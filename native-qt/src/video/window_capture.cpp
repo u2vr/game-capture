@@ -601,6 +601,7 @@ class WindowCapture::Impl {
     }
 
     bool startCapture(HWND hwnd, int width, int height, int fps, bool preserveAlpha) {
+        std::lock_guard<std::recursive_mutex> controlLock(captureControlMutex_);
         spdlog::info("[Capture::Impl] startCapture hwnd={} {}x{} @{}fps preserveAlpha={}",
                      (void*)hwnd,
                      width,
@@ -643,6 +644,7 @@ class WindowCapture::Impl {
     }
 
     void stopCapture() {
+        std::lock_guard<std::recursive_mutex> controlLock(captureControlMutex_);
         capturing_.store(false, std::memory_order_release);
         if (captureThread_.joinable()) {
             captureThread_.join();
@@ -837,11 +839,13 @@ class WindowCapture::Impl {
             auto d3dDevice = createDirect3DDevice();
             if (!d3dDevice) {
                 spdlog::error("[Capture::Impl] createDirect3DDevice failed");
+                stopCapture();
                 return false;
             }
             auto size = captureItem_.Size();
             if (size.Width <= 0 || size.Height <= 0) {
                 spdlog::error("[Capture::Impl] Invalid capture item size {}x{}", size.Width, size.Height);
+                stopCapture();
                 return false;
             }
             graphicsDevice_ = d3dDevice;
@@ -868,12 +872,15 @@ class WindowCapture::Impl {
             return true;
         } catch (const winrt::hresult_error& e) {
             spdlog::error("[Capture::Impl] WinRT exception: hr=0x{:08x} msg={}", (unsigned int)e.code(), winrt::to_string(e.message()));
+            stopCapture();
             return false;
         } catch (const std::exception& e) {
             spdlog::error("[Capture::Impl] Exception: {}", e.what());
+            stopCapture();
             return false;
         } catch (...) {
             spdlog::error("[Capture::Impl] Unknown exception in startGraphicsCapture");
+            stopCapture();
             return false;
         }
     }
@@ -1497,6 +1504,7 @@ class WindowCapture::Impl {
         Impl *owner = nullptr;
     };
     std::shared_ptr<FrameCallbackState> frameCallbackState_;
+    std::recursive_mutex captureControlMutex_;
     std::mutex processFrameMutex_;
     FrameCallback frameCallback_;
     FrameAdmissionCallback frameAdmissionCallback_;

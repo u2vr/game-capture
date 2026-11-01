@@ -1480,6 +1480,7 @@ void MainWindow::setupUI() {
             try {
                 const auto mode = videoSourceModeFromUiValue(sourceMode);
                 core_->switchCaptureSource(mode, std::string());
+                refreshSelectedWindowPreview();
                 updateStatus("Streaming placeholder (select a source)", "live");
             } catch (const std::exception &e) {
                 spdlog::error("[MainWindow] Exception switching source mode while live: {}", e.what());
@@ -2620,17 +2621,19 @@ void MainWindow::onWindowSelected(const QString &windowId) {
     try {
         selectedWindowId_ = windowId;
         const bool hasSelection = !windowId.isEmpty();
-        refreshSelectedWindowPreview();
-        updateGoLiveButton();
         if (isLive_) {
             const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
             const auto mode = videoSourceModeFromUiValue(sourceMode);
             if (core_) {
                 core_->switchCaptureSource(mode, windowId.toStdString());
             }
+            refreshSelectedWindowPreview();
+            updateGoLiveButton();
             updateStatus(hasSelection ? "Switched capture source" : "Source cleared - streaming placeholder", "live");
             return;
         }
+        refreshSelectedWindowPreview();
+        updateGoLiveButton();
         if (hasSelection) {
             const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
             updateStatus(
@@ -3234,7 +3237,7 @@ void MainWindow::onGoLiveClicked() {
 
                 self->updateStatus(self->core_->isExternalOutput() ? "Connecting to output..." : "LIVE",
                     self->core_->isExternalOutput() ? "connecting" : "live");
-                self->refreshPublisherCameraPreview();
+                self->refreshSelectedWindowPreview();
 
                 const QString shareLink = QString::fromStdString(self->core_->getShareLink());
                 if (self->shareLabel_) {
@@ -3567,7 +3570,7 @@ void MainWindow::onStatsTimer() {
             microphoneAudioLevelLabel_,
             showAdditionalMicLevel ? core_->getAdditionalAudioLevelRms() : 0.0f,
             showAdditionalMicLevel ? core_->getAdditionalAudioPeak() : 0.0f);
-        refreshPublisherCameraPreview();
+        refreshSelectedWindowPreview();
     } else {
         resetOperatorHealthUi();
     }
@@ -4214,20 +4217,45 @@ void MainWindow::refreshSelectedWindowPreview() {
     if (isLive_ && core_) {
         const auto frame = core_->getPublisherPreviewFrame();
         if (frame && !frame->data.empty() && frame->width > 0 && frame->height > 0) {
-            QImage img(frame->data.data(), frame->width, frame->height, frame->stride, QImage::Format_ARGB32);
-            QSize targetSize = previewLabel_->contentsRect().size();
-            if (!targetSize.isValid() || targetSize.isEmpty()) {
-                targetSize = previewLabel_->size();
+            QImage img;
+            if (frame->format == versus::video::CapturedFrame::Format::BGRA &&
+                frame->stride >= frame->width * 4 &&
+                frame->data.size() >=
+                    static_cast<size_t>(frame->stride) * static_cast<size_t>(frame->height)) {
+                img = QImage(
+                          frame->data.data(),
+                          frame->width,
+                          frame->height,
+                          frame->stride,
+                          QImage::Format_ARGB32)
+                          .copy();
+            } else if (frame->format == versus::video::CapturedFrame::Format::Gray &&
+                       frame->stride >= frame->width &&
+                       frame->data.size() >=
+                           static_cast<size_t>(frame->stride) * static_cast<size_t>(frame->height)) {
+                img = QImage(
+                          frame->data.data(),
+                          frame->width,
+                          frame->height,
+                          frame->stride,
+                          QImage::Format_Grayscale8)
+                          .copy();
             }
-            if (!targetSize.isValid() || targetSize.isEmpty()) {
-                targetSize = QSize(420, 220);
+            if (!img.isNull()) {
+                QSize targetSize = previewLabel_->contentsRect().size();
+                if (!targetSize.isValid() || targetSize.isEmpty()) {
+                    targetSize = previewLabel_->size();
+                }
+                if (!targetSize.isValid() || targetSize.isEmpty()) {
+                    targetSize = QSize(420, 220);
+                }
+                previewLabel_->setText(QString());
+                previewLabel_->setPixmap(QPixmap::fromImage(img).scaled(
+                    targetSize,
+                    Qt::KeepAspectRatio,
+                    Qt::SmoothTransformation));
+                return;
             }
-            previewLabel_->setText(QString());
-            previewLabel_->setPixmap(QPixmap::fromImage(img).scaled(
-                targetSize,
-                Qt::KeepAspectRatio,
-                Qt::SmoothTransformation));
-            return;
         }
     }
 

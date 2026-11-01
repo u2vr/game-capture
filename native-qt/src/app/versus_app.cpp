@@ -35,6 +35,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <roapi.h>
 #endif
 
 namespace versus::app {
@@ -7608,6 +7609,9 @@ void VersusApp::startVideoMaintenanceThread() {
     }
 
     videoMaintenanceThread_ = std::thread([this]() {
+#ifdef _WIN32
+        RoInitialize(RO_INIT_MULTITHREADED);
+#endif
         int64_t lastInfoBroadcastMs = 0;
         bool wasSourceCapturing = false;
         while (videoMaintenanceRunning_.load()) {
@@ -7631,21 +7635,30 @@ void VersusApp::startVideoMaintenanceThread() {
                                 const auto hwndVal = static_cast<uintptr_t>(std::stoull(lifecycle.selectedWindowId, nullptr, 0));
                                 HWND targetHwnd = reinterpret_cast<HWND>(hwndVal);
                                 if (targetHwnd && IsWindow(targetHwnd) && !IsIconic(targetHwnd)) {
-                                    video::EncoderConfig captureConfig;
-                                    {
-                                        std::lock_guard<std::mutex> lock(videoSendMutex_);
-                                        captureConfig = videoConfig_;
-                                    }
-                                    if (windowCapture_.startCapture(
-                                            lifecycle.selectedWindowId,
-                                            captureConfig.width > 0 ? captureConfig.width : 1920,
-                                            captureConfig.height > 0 ? captureConfig.height : 1080,
-                                            captureConfig.frameRate > 0 ? captureConfig.frameRate : 60,
-                                            captureConfig.enableAlpha ||
-                                                captureConfig.alphaBackgroundMode != video::AlphaBackgroundMode::None)) {
-                                        spdlog::info("[App] Restored capture for window {}", lifecycle.selectedWindowId);
-                                        sourceCapturing = true;
-                                        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                                    std::unique_lock<std::mutex> controlLock(runtimeVideoControlMutex_, std::try_to_lock);
+                                    if (controlLock.owns_lock()) {
+                                        const auto currentLifecycle = lifecycleStateSnapshot();
+                                        if (currentLifecycle.videoSourceMode == VideoSourceMode::Window &&
+                                            currentLifecycle.selectedWindowId == lifecycle.selectedWindowId &&
+                                            !windowCapture_.isCapturing() &&
+                                            live_.load(std::memory_order_relaxed)) {
+                                            video::EncoderConfig captureConfig;
+                                            {
+                                                std::lock_guard<std::mutex> lock(videoSendMutex_);
+                                                captureConfig = videoConfig_;
+                                            }
+                                            if (windowCapture_.startCapture(
+                                                    currentLifecycle.selectedWindowId,
+                                                    captureConfig.width > 0 ? captureConfig.width : 1920,
+                                                    captureConfig.height > 0 ? captureConfig.height : 1080,
+                                                    captureConfig.frameRate > 0 ? captureConfig.frameRate : 60,
+                                                    captureConfig.enableAlpha ||
+                                                        captureConfig.alphaBackgroundMode != video::AlphaBackgroundMode::None)) {
+                                                spdlog::info("[App] Restored capture for window {}", currentLifecycle.selectedWindowId);
+                                                sourceCapturing = true;
+                                                pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                                            }
+                                        }
                                     }
                                 }
                             } catch (...) {
@@ -7749,6 +7762,9 @@ void VersusApp::startVideoMaintenanceThread() {
 
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+#ifdef _WIN32
+        RoUninitialize();
+#endif
     });
 }
 
