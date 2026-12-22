@@ -227,6 +227,28 @@ std::string generateUuid() {
     return ss.str();
 }
 
+std::chrono::milliseconds signalingPingInterval() {
+    constexpr int kDefaultIntervalMs = 10000;
+    constexpr long kMinIntervalMs = 500;
+    constexpr long kMaxIntervalMs = 60000;
+
+    if (const char *env = std::getenv("VERSUS_SIGNALING_PING_INTERVAL_MS")) {
+        char *end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && parsed > 0) {
+            const long clamped = std::clamp(parsed, kMinIntervalMs, kMaxIntervalMs);
+            if (clamped != parsed) {
+                spdlog::warn("[Signaling] Clamped VERSUS_SIGNALING_PING_INTERVAL_MS={} to {}ms",
+                             parsed, clamped);
+            }
+            return std::chrono::milliseconds(clamped);
+        }
+        spdlog::warn("[Signaling] Ignoring invalid VERSUS_SIGNALING_PING_INTERVAL_MS='{}'", env);
+    }
+
+    return std::chrono::milliseconds(kDefaultIntervalMs);
+}
+
 std::string generateStreamId() {
     auto now = std::chrono::system_clock::now().time_since_epoch().count();
     std::stringstream ss;
@@ -813,16 +835,38 @@ struct VdoSignaling::Impl {
         }
         std::string payload = msg.dump();
         logSignalingMessageMetadata("Sending", msg, payload, kindHint);
+        bool sent = false;
         try {
             if (!socketRef->send(payload)) {
                 spdlog::warn("[Signaling] WebSocket rejected outgoing message");
-                return false;
+            } else {
+                sent = true;
             }
-            return true;
         } catch (const std::exception &error) {
             spdlog::warn("[Signaling] WebSocket send failed: {}", error.what());
         } catch (...) {
             spdlog::warn("[Signaling] WebSocket send failed");
+        }
+        if (sent) {
+            return true;
+        }
+        if (!socketRef->isOpen()) {
+            DisconnectedCallback disconnectCb;
+            bool shouldNotify = false;
+            {
+                std::lock_guard<std::mutex> lock(socketLifecycle->mutex);
+                if (!socketLifecycle->admissionClosed &&
+                    socketLifecycle->activeSocket == socketRef) {
+                    if (connected.exchange(false)) {
+                        shouldNotify = true;
+                        disconnectCb = onDisconnected;
+                    }
+                }
+            }
+            if (shouldNotify && disconnectCb) {
+                spdlog::warn("[Signaling] Socket closed on send failure; notifying disconnect");
+                disconnectCb();
+            }
         }
         return false;
     }
@@ -912,10 +956,12 @@ bool VdoSignaling::connect(const std::string &server, const std::function<bool()
     retiredSockets.clear();
     impl_->connectionFailed.store(false);
 
-    // Configure WebSocket with proper timeout
+    // Configure WebSocket with proper timeout and RFC 6455 keepalive pings
+    // so half-open/silently-dropped TCP connections are detected promptly.
     rtc::WebSocket::Configuration wsConfig;
     wsConfig.connectionTimeout = std::chrono::seconds(60);
-    wsConfig.pingInterval = std::chrono::milliseconds::zero();
+    wsConfig.pingInterval = signalingPingInterval();
+    wsConfig.maxOutstandingPings = 2;
     wsConfig.disableTlsVerification = false;
 
     auto socket = std::make_shared<rtc::WebSocket>(wsConfig);
@@ -953,7 +999,7 @@ bool VdoSignaling::connect(const std::string &server, const std::function<bool()
             impl_->onDisconnected();
         }
     });
-    socket->onError([this, acquireCallbackLease](std::string error) {
+    socket->onError([this, acquireCallbackLease, socketWeak](std::string error) {
         auto callbackLease = acquireCallbackLease();
         if (!callbackLease) {
             spdlog::debug("[Signaling] Ignoring stale onError callback: {}", error);
@@ -961,6 +1007,10 @@ bool VdoSignaling::connect(const std::string &server, const std::function<bool()
         }
         spdlog::error("[Signaling] WebSocket onError: {}", error);
         impl_->connectionFailed.store(true);
+        const auto cbSocket = socketWeak.lock();
+        if (!cbSocket || !cbSocket->isOpen()) {
+            impl_->connected.store(false);
+        }
         if (impl_->onError) {
             impl_->onError(error);
         }

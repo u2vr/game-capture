@@ -217,6 +217,7 @@ int main(int argc, char *argv[]) {
     int maxViewers = 10;
     bool remoteControlEnabled = false;
     bool roomModeLqEnabled = true;
+    bool autoReconnect = true;
     std::string remoteControlToken;
     bool alphaWorkflowEnabled = false;
     bool alphaBackgroundConfigured = false;
@@ -330,6 +331,10 @@ int main(int argc, char *argv[]) {
         } else if (arg == "--no-audio-red") {
             audioRed = false;
             audioRedSpecified = true;
+        } else if (arg == "--auto-reconnect") {
+            autoReconnect = true;
+        } else if (arg == "--no-auto-reconnect") {
+            autoReconnect = false;
         } else if (arg.find("--audio-bitrate-kbps=") == 0) {
             const auto parsed = parsePositiveInteger(arg.substr(21));
             if (!parsed || *parsed < 6 || *parsed > 510) {
@@ -846,6 +851,7 @@ int main(int argc, char *argv[]) {
     core.setVideoSourceMode(videoSourceMode);
     core.setIncludeMicrophone(includeMicrophone);
     core.setMicrophoneDeviceId(microphoneDeviceId);
+    core.setAutoReconnectEnabled(autoReconnect);
 
     if (headless) {
         // Headless mode - auto-configure and start streaming
@@ -889,6 +895,8 @@ int main(int argc, char *argv[]) {
         options.remoteControlToken = remoteControlToken;
         options.roomModeLqEnabled = roomModeLqEnabled;
         options.iceMode = iceMode;
+        options.autoReconnect = autoReconnect;
+        options.output.autoReconnect = autoReconnect;
         if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
             options.streamId.clear(); options.room.clear(); options.password.clear();
             options.remoteControlEnabled = false; options.remoteControlToken.clear(); options.roomModeLqEnabled = false;

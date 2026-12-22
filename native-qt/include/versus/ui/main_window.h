@@ -128,6 +128,7 @@ class MainWindow : public QMainWindow {
     QComboBox *cameraResolutionSelect_ = nullptr;
     QComboBox *cameraFpsSelect_ = nullptr;
     QCheckBox *advancedToggle_ = nullptr;
+    QCheckBox *autoReconnectCheck_ = nullptr;
     QWidget *advancedPanel_ = nullptr;
     QComboBox *resolutionSelect_ = nullptr;
     QComboBox *fpsSelect_ = nullptr;

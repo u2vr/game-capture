@@ -280,6 +280,7 @@ private slots:
     void testAlphaBackgroundControls();
     void testFfmpegAlphaStatusMessaging();
     void testAlphaWorkflowMessaging();
+    void testAutoReconnectCheckboxAndPersistence();
 
 private:
     QTemporaryDir settingsDir_;
@@ -2490,6 +2491,31 @@ void TestMainWindow::testAlphaWorkflowMessaging() {
     codecCombo->setCurrentIndex(av1Index);
     QVERIFY(alphaCheck->text().contains("alpha-preserving"));
     QVERIFY(alphaCheck->toolTip().contains("use VP9"));
+}
+
+void TestMainWindow::testAutoReconnectCheckboxAndPersistence() {
+    auto *autoReconnect = window_->findChild<QCheckBox *>("autoReconnectCheck");
+    QVERIFY(autoReconnect != nullptr);
+    QCOMPARE(autoReconnect->text(), QStringLiteral("Autoreconnect"));
+    QVERIFY(autoReconnect->isChecked());
+    QVERIFY(autoReconnect->isEnabled());
+
+    auto options = versus::ui::MainWindowTestAccess::buildStartOptionsFromUi(*window_);
+    QVERIFY(options.autoReconnect);
+    QVERIFY(options.output.autoReconnect);
+
+    // Must remain toggleable while streaming/locked.
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+    QVERIFY(autoReconnect->isEnabled());
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
+
+    autoReconnect->setChecked(false);
+    options = versus::ui::MainWindowTestAccess::buildStartOptionsFromUi(*window_);
+    QVERIFY(!options.autoReconnect);
+    QVERIFY(!options.output.autoReconnect);
+
+    QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
+    QVERIFY(autoReconnect->isChecked());
 }
 
 QTEST_MAIN(TestMainWindow)

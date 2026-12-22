@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -26,6 +27,7 @@ class WebSocket {
     struct Configuration {
         std::chrono::milliseconds connectionTimeout{0};
         std::chrono::milliseconds pingInterval{0};
+        std::optional<int> maxOutstandingPings;
         bool disableTlsVerification = false;
     };
 

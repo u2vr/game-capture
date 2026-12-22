@@ -64,6 +64,12 @@ constexpr int64_t kPrimaryAudioActiveWindowMs = 250;
 constexpr int64_t kRoomInitGracePeriodMs = 1500;
 constexpr int64_t kDirectInitGracePeriodMs = 1000;
 constexpr int64_t kDisconnectedPeerPruneMs = 90000;
+constexpr int64_t kPeerAutoReconnectInitialDelayMs = 6000;
+constexpr int64_t kPeerAutoReconnectFailedDelayMs = 2000;
+constexpr int64_t kPeerAutoReconnectCooldownMs = 10000;
+constexpr int kPeerAutoReconnectMaxAttempts = 4;
+constexpr int64_t kStreamIdInUseRecoveryGraceMs = 15000;
+constexpr int kStreamIdInUseRecoveryMaxRetries = 6;
 constexpr int64_t kResizeKeyframeCooldownMs = 700;
 constexpr int64_t kPendingRemoteCandidateTtlMs = 15000;
 constexpr int kHardwareFailSampleWindow = 300;
@@ -1559,6 +1565,18 @@ bool VersusApp::setAudioEncodingConfig(int bitrateKbps, int channels, bool pcm, 
     return true;
 }
 
+void VersusApp::setAutoReconnectEnabled(bool enabled) {
+    autoReconnectEnabled_.store(enabled, std::memory_order_relaxed);
+    if (auto external = externalOutput_.load()) {
+        external->setAutoReconnect(enabled);
+    }
+    spdlog::info("[App] Autoreconnect {}", enabled ? "enabled" : "disabled");
+}
+
+bool VersusApp::isAutoReconnectEnabled() const {
+    return autoReconnectEnabled_.load(std::memory_order_relaxed);
+}
+
 bool VersusApp::goLive(const StartOptions &options) {
     if (live_) {
         return true;
@@ -1570,6 +1588,10 @@ bool VersusApp::goLive(const StartOptions &options) {
     stopRequested_.store(false);
     resetDuplicateOfferRecheckSchedulerForLive();
     reconnecting_.store(false);
+    autoReconnectEnabled_.store(options.autoReconnect, std::memory_order_relaxed);
+    lastSignalingRecoverySuccessMs_.store(0, std::memory_order_relaxed);
+    streamIdInUseRecoveryRetries_.store(0, std::memory_order_relaxed);
+    streamIdInUseDuringRecovery_.store(false, std::memory_order_relaxed);
     videoTrackActive_.store(false);
     pendingGlobalKeyframe_.store(true);
     lastKeyframeSendMs_.store(0);
@@ -1631,7 +1653,9 @@ bool VersusApp::goLive(const StartOptions &options) {
         media.audioEnabled = lifecycle.audioSourceMode != AudioSourceMode::None || lifecycle.includeMicrophone;
         media.iceMode = options.iceMode;
         media.ffmpegPath = video::VideoEncoder::resolveFfmpegPath(videoState.config.ffmpegPath);
-        auto destination = std::make_shared<output::Session>(options.output, media, [this] {
+        output::Config outputConfig = options.output;
+        outputConfig.autoReconnect = options.autoReconnect;
+        auto destination = std::make_shared<output::Session>(outputConfig, media, [this] {
             pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
         });
         if (!destination->start()) {
@@ -1782,6 +1806,15 @@ bool VersusApp::goLive(const StartOptions &options) {
 
     live_ = true;
     startVideoMaintenanceThread();
+    if (!signaling_.isConnected() && !stopRequested_.load()) {
+        if (autoReconnectEnabled_.load(std::memory_order_relaxed)) {
+            spdlog::warn("[App] Signaling dropped during goLive startup; starting recovery");
+            startSignalingRecovery("Signaling connection dropped. Attempting to reconnect...");
+        } else {
+            spdlog::warn("[App] Signaling dropped during goLive startup (autoreconnect disabled)");
+            emitRuntimeEvent("Signaling connection dropped.", true);
+        }
+    }
     emitRoomQualityCodecUnavailable(roomQualityWarning);
     return true;
 }
@@ -2367,6 +2400,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"live", live_.load(std::memory_order_relaxed)},
         {"capturing", capturing_.load(std::memory_order_relaxed)},
         {"reconnecting", reconnecting_.load(std::memory_order_relaxed)},
+        {"auto_reconnect", autoReconnectEnabled_.load(std::memory_order_relaxed)},
         {"stop_requested", stopRequested_.load(std::memory_order_relaxed)}
     };
     root["room_quality"] = {
@@ -3489,6 +3523,9 @@ void VersusApp::handlePeerConnectionState(
             peer->directFailureNoticeEmitted = false;
         }
         peer->disconnectedSinceMs.store(0, std::memory_order_relaxed);
+        peer->autoReconnectAttempts.store(0, std::memory_order_relaxed);
+        peer->lastAutoReconnectAttemptMs.store(0, std::memory_order_relaxed);
+        streamIdInUseRecoveryRetries_.store(0, std::memory_order_relaxed);
         pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
         lastKeyframeSendMs_.store(0, std::memory_order_relaxed);
         peer->waitingForKeyframe.store(true, std::memory_order_relaxed);
@@ -3561,6 +3598,8 @@ void VersusApp::handlePeerDataChannelState(
     recordPeerEvent(peer, open ? "datachannel-open" : "datachannel-closed");
     if (open) {
         peer->disconnectedSinceMs.store(0, std::memory_order_relaxed);
+        peer->autoReconnectAttempts.store(0, std::memory_order_relaxed);
+        peer->lastAutoReconnectAttemptMs.store(0, std::memory_order_relaxed);
         if (!peer->initReceived.load(std::memory_order_relaxed)) {
             const int64_t graceMs = peer->roomMode
                 ? kRoomInitGracePeriodMs
@@ -3588,7 +3627,12 @@ void VersusApp::setupSignalingCallbacks() {
         if (!live_ || stopRequested_.load()) {
             return;
         }
-        startSignalingRecovery();
+        if (!autoReconnectEnabled_.load(std::memory_order_relaxed)) {
+            spdlog::warn("[Signaling] Autoreconnect disabled; stopping stream after disconnect");
+            emitRuntimeEvent("Signaling connection dropped.", true);
+            return;
+        }
+        startSignalingRecovery("Signaling connection dropped. Attempting to reconnect...");
     });
 
     signaling_.onError([this](const std::string &error) {
@@ -3600,7 +3644,12 @@ void VersusApp::setupSignalingCallbacks() {
             spdlog::warn("[Signaling] Ignoring reconnect on non-fatal error while socket remains connected");
             return;
         }
-        startSignalingRecovery();
+        if (!autoReconnectEnabled_.load(std::memory_order_relaxed)) {
+            spdlog::warn("[Signaling] Autoreconnect disabled; stopping stream after signaling error");
+            emitRuntimeEvent("Signaling connection dropped.", true);
+            return;
+        }
+        startSignalingRecovery("Signaling connection dropped. Attempting to reconnect...");
     });
 
     signaling_.onAlert([this](const std::string &message) {
@@ -3608,6 +3657,32 @@ void VersusApp::setupSignalingCallbacks() {
         const bool streamIdInUse = isStreamIdInUseAlert(lower);
 
         if (streamIdInUse) {
+            if (autoReconnectEnabled_.load(std::memory_order_relaxed) &&
+                live_.load() && !stopRequested_.load()) {
+                const int64_t nowMs = steadyNowMs();
+                const int64_t lastRecMs =
+                    lastSignalingRecoverySuccessMs_.load(std::memory_order_relaxed);
+                const bool inRecoveryWindow =
+                    reconnecting_.load(std::memory_order_relaxed) ||
+                    (lastRecMs > 0 && (nowMs - lastRecMs) < kStreamIdInUseRecoveryGraceMs);
+                if (inRecoveryWindow &&
+                    streamIdInUseRecoveryRetries_.load(std::memory_order_relaxed) <
+                        kStreamIdInUseRecoveryMaxRetries) {
+                    const int retryNum =
+                        streamIdInUseRecoveryRetries_.fetch_add(1, std::memory_order_relaxed) + 1;
+                    streamIdInUseDuringRecovery_.store(true, std::memory_order_relaxed);
+                    spdlog::warn(
+                        "[App] Stream ID still in use during reconnect recovery (retry {}/{}); retrying...",
+                        retryNum,
+                        kStreamIdInUseRecoveryMaxRetries);
+                    if (!reconnecting_.load(std::memory_order_relaxed)) {
+                        startSignalingRecovery(
+                            "Stream ID still clearing on server. Attempting to reconnect...");
+                    }
+                    return;
+                }
+            }
+
             const std::string notify =
                 "Stream ID is already in use. Pick a different Stream ID and try again.";
             spdlog::error("[App] {}", notify);
@@ -4668,6 +4743,7 @@ void VersusApp::pruneTimedOutPeerInits(int64_t nowMs) {
         }
     }
 
+    bool prunedAnyStaleDisconnected = false;
     for (const auto &peer : disconnected) {
         const int64_t disconnectedSinceMs = peer->disconnectedSinceMs.load(std::memory_order_relaxed);
         if (disconnectedSinceMs <= 0 || (nowMs - disconnectedSinceMs) < kDisconnectedPeerPruneMs) {
@@ -4678,6 +4754,24 @@ void VersusApp::pruneTimedOutPeerInits(int64_t nowMs) {
                      peer->session,
                      nowMs - disconnectedSinceMs);
         removePeerSession(peer, "stale-disconnected-prune");
+        prunedAnyStaleDisconnected = true;
+    }
+
+    if (prunedAnyStaleDisconnected &&
+        autoReconnectEnabled_.load(std::memory_order_relaxed) &&
+        live_.load() && !stopRequested_.load() &&
+        !isExternalOutput() &&
+        !reconnecting_.load()) {
+        bool noPeersLeft = false;
+        {
+            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
+            noPeersLeft = peerSessions_.empty();
+        }
+        if (noPeersLeft) {
+            spdlog::info(
+                "[App] Last peer pruned after stale disconnect; refreshing signaling connection for autoreconnect");
+            startSignalingRecovery("Peer disconnected. Reconnecting to signaling server...");
+        }
     }
 
     for (const auto &peer : expired) {
@@ -7509,22 +7603,145 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
 
 }
 
-void VersusApp::startSignalingRecovery() {
+void VersusApp::attemptAutoReconnectForDisconnectedPeers(int64_t nowMs, bool forceImmediate) {
+    if (!autoReconnectEnabled_.load(std::memory_order_relaxed) ||
+        !live_.load() ||
+        stopRequested_.load() ||
+        isExternalOutput() ||
+        reconnecting_.load() ||
+        !signaling_.isConnected()) {
+        return;
+    }
+
+    std::vector<std::shared_ptr<PeerSession>> candidates;
+    {
+        std::lock_guard<std::mutex> lock(peerSessionsMutex_);
+        for (const auto &entry : peerSessions_) {
+            const auto &peer = entry.second;
+            if (!peer || !peer->client) {
+                continue;
+            }
+            const int64_t disconnectedSinceMs =
+                peer->disconnectedSinceMs.load(std::memory_order_relaxed);
+            if (disconnectedSinceMs <= 0) {
+                continue;
+            }
+            bool skipForState = false;
+            {
+                std::lock_guard<std::mutex> negotiationLock(peer->negotiationMutex);
+                if (peer->removed || peer->sessionInitializing || peer->directFailureNoticeEmitted) {
+                    skipForState = true;
+                }
+            }
+            if (skipForState) {
+                continue;
+            }
+            const int attempts = peer->autoReconnectAttempts.load(std::memory_order_relaxed);
+            if (forceImmediate) {
+                if (attempts > kPeerAutoReconnectMaxAttempts) {
+                    continue;
+                }
+            } else {
+                if (attempts >= kPeerAutoReconnectMaxAttempts) {
+                    continue;
+                }
+            }
+            const auto state = peer->client->connectionState();
+            if (state == webrtc::ConnectionState::Connected) {
+                continue;
+            }
+            if (!forceImmediate) {
+                if (state != webrtc::ConnectionState::Disconnected &&
+                    state != webrtc::ConnectionState::Failed) {
+                    continue;
+                }
+                const int64_t requiredDelay =
+                    (state == webrtc::ConnectionState::Failed)
+                        ? kPeerAutoReconnectFailedDelayMs
+                        : kPeerAutoReconnectInitialDelayMs;
+                if ((nowMs - disconnectedSinceMs) < requiredDelay) {
+                    continue;
+                }
+                const int64_t lastAttemptMs =
+                    peer->lastAutoReconnectAttemptMs.load(std::memory_order_relaxed);
+                if (lastAttemptMs > 0 && (nowMs - lastAttemptMs) < kPeerAutoReconnectCooldownMs) {
+                    continue;
+                }
+            }
+            candidates.push_back(peer);
+        }
+    }
+
+    for (const auto &peer : candidates) {
+        if (!live_.load() ||
+            stopRequested_.load() ||
+            !autoReconnectEnabled_.load(std::memory_order_relaxed) ||
+            reconnecting_.load() ||
+            !signaling_.isConnected()) {
+            return;
+        }
+        const int attempt =
+            peer->autoReconnectAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        peer->lastAutoReconnectAttemptMs.store(nowMs, std::memory_order_relaxed);
+        if (attempt == 1) {
+            emitRuntimeEvent("Peer disconnected. Attempting to reconnect...", false);
+        }
+        spdlog::info(
+            "[App] Auto-reconnecting peer {}:{} (attempt {}, forceImmediate={})",
+            peer->uuid,
+            peer->session,
+            attempt,
+            forceImmediate);
+        sendPeerOffer(
+            peer,
+            forceImmediate ? "signaling-recovery-peer-rebuild" : "auto-reconnect-peer-recovery",
+            true);
+    }
+}
+
+void VersusApp::startSignalingRecovery(const char *reason) {
+    if (!autoReconnectEnabled_.load(std::memory_order_relaxed)) {
+        return;
+    }
     if (reconnecting_.exchange(true)) {
         return;
     }
 
-    emitRuntimeEvent("Signaling connection dropped. Attempting to reconnect...", false);
+    const std::string initialEvent = (reason && reason[0] != '\0')
+        ? std::string(reason)
+        : std::string("Signaling connection dropped. Attempting to reconnect...");
+    emitRuntimeEvent(initialEvent, false);
     stopSignalingRecoveryThread();
-    signalingRecoveryThread_ = std::thread([this]() {
+    signalingRecoveryThread_ = std::thread([this, initialEvent]() {
         int attempt = 0;
         while (true) {
             if (!live_ || stopRequested_.load()) {
                 reconnecting_.store(false);
                 return;
             }
+            if (!autoReconnectEnabled_.load(std::memory_order_relaxed)) {
+                reconnecting_.store(false);
+                emitRuntimeEvent("Signaling connection dropped (autoreconnect disabled).", true);
+                return;
+            }
 
             attempt++;
+            if (attempt == 1 && initialEvent.find("Stream ID") != std::string::npos) {
+                for (int tick = 0; tick < 20; ++tick) {
+                    if (!live_ || stopRequested_.load()) {
+                        reconnecting_.store(false);
+                        return;
+                    }
+                    if (!autoReconnectEnabled_.load(std::memory_order_relaxed)) {
+                        reconnecting_.store(false);
+                        emitRuntimeEvent("Signaling connection dropped (autoreconnect disabled).", true);
+                        return;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+
+            streamIdInUseDuringRecovery_.store(false, std::memory_order_relaxed);
             pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
             spdlog::warn("[App] Signaling recovery attempt {}", attempt);
 
@@ -7535,7 +7752,9 @@ void VersusApp::startSignalingRecovery() {
                 signaling_.disconnect();
 
                 if (signaling_.connect(lifecycleState.startOptions.server, [this]() {
-                        return stopRequested_.load() || !live_.load();
+                        return stopRequested_.load() ||
+                               !live_.load() ||
+                               !autoReconnectEnabled_.load(std::memory_order_relaxed);
                     })) {
                     signaling_.setPassword(lifecycleState.password);
                     if (lifecycleState.password == "false" ||
@@ -7568,9 +7787,18 @@ void VersusApp::startSignalingRecovery() {
             }
 
             if (recovered) {
+                if (streamIdInUseDuringRecovery_.load(std::memory_order_relaxed)) {
+                    spdlog::warn("[App] Signaling recovery hit Stream ID conflict; retrying");
+                    recovered = false;
+                }
+            }
+
+            if (recovered) {
+                lastSignalingRecoverySuccessMs_.store(steadyNowMs(), std::memory_order_relaxed);
                 spdlog::info("[App] Signaling recovery succeeded");
                 emitRuntimeEvent("Reconnected to signaling server.", false);
                 reconnecting_.store(false);
+                attemptAutoReconnectForDisconnectedPeers(steadyNowMs(), true);
                 return;
             }
 
@@ -7583,6 +7811,11 @@ void VersusApp::startSignalingRecovery() {
             for (int tick = 0; tick < waitSeconds * 10; ++tick) {
                 if (!live_ || stopRequested_.load()) {
                     reconnecting_.store(false);
+                    return;
+                }
+                if (!autoReconnectEnabled_.load(std::memory_order_relaxed)) {
+                    reconnecting_.store(false);
+                    emitRuntimeEvent("Signaling connection dropped (autoreconnect disabled).", true);
                     return;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -7702,6 +7935,7 @@ void VersusApp::startVideoMaintenanceThread() {
 
             const int64_t nowMs = steadyNowMs();
             pruneTimedOutPeerInits(nowMs);
+            attemptAutoReconnectForDisconnectedPeers(nowMs, false);
             const bool trackActive = hasAnyActiveVideoTrack();
             const bool wasTrackActive = videoTrackActive_.exchange(trackActive, std::memory_order_relaxed);
             if (trackActive && !wasTrackActive) {

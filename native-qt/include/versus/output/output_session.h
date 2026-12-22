@@ -25,6 +25,7 @@ struct Config {
     std::string passphrase;
     int latencyMs = 200;
     int aacBitrateKbps = defaults::AudioBitrateKbps;
+    bool autoReconnect = true;
 };
 
 // Errors and destination labels never include URL paths, query strings or keys.
@@ -66,6 +67,7 @@ class Session {
     Session &operator=(const Session &) = delete;
     bool start();
     void stop();
+    void setAutoReconnect(bool enabled);
     bool wantsVideo() const;
     bool wantsAudio() const;
     bool usesPcmInput() const;

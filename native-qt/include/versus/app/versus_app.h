@@ -154,6 +154,7 @@ struct StartOptions {
     bool remoteControlEnabled = false;
     std::string remoteControlToken;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
+    bool autoReconnect = true;
 };
 
 class VersusApp {
@@ -184,6 +185,8 @@ class VersusApp {
 
     bool goLive(const StartOptions &options);
     void stopLive();
+    void setAutoReconnectEnabled(bool enabled);
+    bool isAutoReconnectEnabled() const;
 
     void setVideoConfig(const versus::video::EncoderConfig &config);
     void setAudioSourceMode(AudioSourceMode mode);
@@ -332,8 +335,9 @@ class VersusApp {
     void handlePeerDataChannelState(const std::shared_ptr<PeerSession> &peer,
                                     bool open,
                                     uint64_t clientTransportGeneration);
-    void startSignalingRecovery();
+    void startSignalingRecovery(const char *reason = nullptr);
     void stopSignalingRecoveryThread();
+    void attemptAutoReconnectForDisconnectedPeers(int64_t nowMs, bool forceImmediate);
     void startVideoMaintenanceThread();
     void stopVideoMaintenanceThread();
     void startEncodeThread();
@@ -495,6 +499,10 @@ class VersusApp {
     std::atomic<bool> capturing_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> reconnecting_{false};
+    std::atomic<bool> autoReconnectEnabled_{true};
+    std::atomic<int64_t> lastSignalingRecoverySuccessMs_{0};
+    std::atomic<int> streamIdInUseRecoveryRetries_{0};
+    std::atomic<bool> streamIdInUseDuringRecovery_{false};
     std::atomic<bool> videoTrackActive_{false};
     std::atomic<bool> pendingGlobalKeyframe_{false};
     std::atomic<bool> captureBackendFailureNotified_{false};
@@ -701,6 +709,8 @@ class VersusApp {
         std::atomic<uint64_t> alphaAdmissionCutoffSequence{0};
         std::atomic<bool> dataChannelOpen{false};
         std::atomic<int64_t> disconnectedSinceMs{0};
+        std::atomic<int> autoReconnectAttempts{0};
+        std::atomic<int64_t> lastAutoReconnectAttemptMs{0};
         std::atomic<bool> statsContinuous{false};
         std::atomic<bool> lastObservedVideoTrackActive{false};
         std::atomic<bool> lastObservedAudioTrackActive{false};

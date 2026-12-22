@@ -93,6 +93,7 @@ struct Session::Impl {
     MediaConfig media;
     std::function<void()> requestKeyframe;
     std::atomic<bool> stopping{true}, restartRequested{false};
+    std::atomic<bool> autoReconnect{true};
     std::thread worker;
     mutable std::mutex mutex;
     std::condition_variable ready;
@@ -102,7 +103,9 @@ struct Session::Impl {
     std::vector<webrtc::IceServerConfig> cachedIceServers;
 
     Impl(Config config, MediaConfig media, std::function<void()> request)
-        : config(std::move(config)), media(std::move(media)), requestKeyframe(std::move(request)) {}
+        : config(std::move(config)), media(std::move(media)), requestKeyframe(std::move(request)) {
+        autoReconnect.store(this->config.autoReconnect, std::memory_order_relaxed);
+    }
 
     void setState(State state, const std::string &message) {
         std::lock_guard lock(mutex);
@@ -523,15 +526,21 @@ struct Session::Impl {
             } catch (const OutputError &error) {
                 if (stopping.load()) break;
                 freshRetry = error.fresh;
-                if (error.permanent) { setState(State::Error, error.what()); clearQueue(); return; }
+                if (error.permanent || !autoReconnect.load(std::memory_order_relaxed)) { setState(State::Error, error.what()); clearQueue(); return; }
                 setState(State::Reconnecting, error.what());
             } catch (...) {
                 if (stopping.load()) break;
                 freshRetry = false;
+                if (!autoReconnect.load(std::memory_order_relaxed)) { setState(State::Error, "Output failed."); clearQueue(); return; }
                 // Library exception messages may contain a destination URL.
                 setState(State::Reconnecting, "Output failed; reconnecting with fresh media.");
             }
             if (stopping.load()) break;
+            if (!autoReconnect.load(std::memory_order_relaxed)) {
+                setState(State::Error, "Output disconnected (autoreconnect disabled).");
+                clearQueue();
+                return;
+            }
             { std::lock_guard lock(mutex); ++current.reconnects; }
             ++attempt; clearQueue();
             if (!pause(freshRetry ? 0 : std::min(attempt, 5) * 1000)) break;
@@ -558,6 +567,9 @@ bool Session::start() {
 void Session::stop() {
     impl_->stopping.store(true); impl_->ready.notify_all();
     if (impl_->worker.joinable()) impl_->worker.join();
+}
+void Session::setAutoReconnect(bool enabled) {
+    impl_->autoReconnect.store(enabled, std::memory_order_relaxed);
 }
 bool Session::wantsVideo() const {
     std::lock_guard lock(impl_->mutex);

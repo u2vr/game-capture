@@ -716,7 +716,8 @@ MainWindow::MainWindow(
 
                 const QString lower = status.toLower();
                 const bool reconnectingMsg = lower.contains("attempting to reconnect") ||
-                                             lower.contains("still reconnecting");
+                                             lower.contains("still reconnecting") ||
+                                             lower.contains("reconnecting to signaling server");
                 const bool reconnectedMsg = lower.contains("reconnected to signaling server");
                 const bool disconnectedMsg = lower.contains("connection dropped");
                 const bool remoteHangupMsg = lower.contains("remote vdo.ninja hangup");
@@ -1039,6 +1040,13 @@ void MainWindow::loadPersistedSettings() {
     }
     updateAlphaBackgroundColorButton();
 
+    const bool autoReconnect = settings.value("network/autoReconnect", true).toBool();
+    if (autoReconnectCheck_) {
+        autoReconnectCheck_->setChecked(autoReconnect);
+    }
+    if (core_) {
+        core_->setAutoReconnectEnabled(autoReconnect);
+    }
     minimizeToTrayOnClose_ = settings.value("ui/minimizeToTrayOnClose", true).toBool();
     if (minimizeToTrayOnCloseAction_) {
         minimizeToTrayOnCloseAction_->setChecked(minimizeToTrayOnClose_);
@@ -1100,6 +1108,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("video/ffmpegPath", ffmpegPathInput_ ? ffmpegPathInput_->text().trimmed() : QString());
     settings.setValue("video/ffmpegOptions", ffmpegOptionsInput_ ? ffmpegOptionsInput_->text() : QString());
     settings.setValue("network/iceMode", iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
+    settings.setValue("network/autoReconnect", autoReconnectCheck_ ? autoReconnectCheck_->isChecked() : true);
     settings.setValue("audio/source", audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString("selected-window"));
     settings.setValue("audio/windowSource", preferredWindowAudioSource_);
     settings.setValue("audio/microphoneMuted", microphoneMuteButton_ && microphoneMuteButton_->isChecked());
@@ -1253,6 +1262,9 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (iceModeSelect_) {
         connect(iceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+    }
+    if (autoReconnectCheck_) {
+        connect(autoReconnectCheck_, &QCheckBox::toggled, this, saveNow);
     }
     if (audioSourceSelect_) {
         connect(
@@ -1655,12 +1667,34 @@ void MainWindow::setupUI() {
     outputSummaryLabel_->hide();
     layout->addWidget(outputSummaryLabel_);
 
+    auto *togglesRow = new QHBoxLayout();
+    togglesRow->setContentsMargins(0, 0, 0, 0);
+    togglesRow->setSpacing(16);
+
     advancedToggle_ = new QCheckBox("Show advanced settings", this);
     advancedToggle_->setObjectName("advancedToggle");
     advancedToggle_->setChecked(false);
     advancedToggle_->setProperty("locked", false);
     advancedToggle_->setCursor(Qt::PointingHandCursor);
-    layout->addWidget(advancedToggle_);
+    togglesRow->addWidget(advancedToggle_);
+
+    autoReconnectCheck_ = new QCheckBox("Autoreconnect", this);
+    autoReconnectCheck_->setObjectName("autoReconnectCheck");
+    autoReconnectCheck_->setAccessibleName("Autoreconnect");
+    autoReconnectCheck_->setAccessibleDescription(
+        "Automatically reconnect signaling, dropped peers, and external outputs after a connection drop.");
+    autoReconnectCheck_->setChecked(true);
+    autoReconnectCheck_->setCursor(Qt::PointingHandCursor);
+    autoReconnectCheck_->setToolTip(
+        "Automatically reconnect to VDO.Ninja signaling, recover dropped viewers, and reconnect external outputs if the connection drops. Can be toggled while live.");
+    connect(autoReconnectCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (core_) {
+            core_->setAutoReconnectEnabled(checked);
+        }
+    });
+    togglesRow->addWidget(autoReconnectCheck_);
+    togglesRow->addStretch();
+    layout->addLayout(togglesRow);
 
     advancedPanel_ = new QWidget(this);
     auto *advancedForm = advancedForm_ = new QFormLayout(advancedPanel_);
@@ -2880,6 +2914,8 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     options.roomModeLqEnabled = roomModeLqPreference_;
     options.iceMode = iceModeFromUiValue(
         iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
+    options.autoReconnect = autoReconnectCheck_ ? autoReconnectCheck_->isChecked() : true;
+    options.output.autoReconnect = options.autoReconnect;
     options.remoteControlEnabled = remoteControlCheck_ ? remoteControlCheck_->isChecked() : false;
     options.remoteControlToken = remoteControlTokenInput_
         ? remoteControlTokenInput_->text().trimmed().toStdString()
@@ -3163,6 +3199,7 @@ void MainWindow::onGoLiveClicked() {
                     core->setSelectedWindow(selectedWindowId);
                     core->setVideoSourceMode(sourceMode);
                     core->setVideoConfig(config);
+                    core->setAutoReconnectEnabled(options.autoReconnect);
                     core->setAudioSourceMode(audioSourceModeFromUiValue(audioSourceValue));
                     core->setIncludeMicrophone(includeMicrophone);
                     core->setMicrophoneDeviceId(microphoneDeviceId.toStdString());
